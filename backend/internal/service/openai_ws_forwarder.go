@@ -44,6 +44,7 @@ const (
 	openAIWSStoreDisabledConnModeOff      = "off"
 
 	openAIWSIngressStagePreviousResponseNotFound = "previous_response_not_found"
+	openAIWSIngressStageUpstreamErrorEvent       = "upstream_error_event"
 	openAIWSMaxPrevResponseIDDeletePasses        = 8
 )
 
@@ -135,12 +136,12 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 	if turnErr.wroteDownstream {
 		return false
 	}
-	switch turnErr.stage {
-	case "write_upstream", "read_upstream":
-		return true
-	default:
-		return false
-	}
+	// A WebSocket write error cannot prove that the response.create frame was
+	// not accepted by the upstream kernel, and every read error happens after a
+	// successful write. Replaying either on a new connection risks duplicate
+	// generation and duplicate billing. Only failures that are explicitly
+	// classified before any write may opt into this helper in the future.
+	return turnErr.stage == "before_write"
 }
 
 func openAIWSIngressTurnRetryReason(err error) string {
@@ -163,6 +164,22 @@ func isOpenAIWSIngressPreviousResponseNotFound(err error) bool {
 		return false
 	}
 	return !turnErr.wroteDownstream
+}
+
+func isOpenAIWSIngressUpstreamErrorEvent(err error) bool {
+	var turnErr *openAIWSIngressTurnError
+	if !errors.As(err, &turnErr) || turnErr == nil {
+		return false
+	}
+	return strings.TrimSpace(turnErr.stage) == openAIWSIngressStageUpstreamErrorEvent
+}
+
+func unwrapOpenAIWSIngressTurnError(err error) error {
+	var turnErr *openAIWSIngressTurnError
+	if errors.As(err, &turnErr) && turnErr != nil && turnErr.cause != nil {
+		return turnErr.cause
+	}
+	return err
 }
 
 // NewOpenAIWSClientCloseError 创建一个客户端 WS 关闭错误。
@@ -290,13 +307,6 @@ func (s *OpenAIGatewayService) openAIWSResponseStickyTTL() time.Duration {
 		}
 	}
 	return time.Hour
-}
-
-func (s *OpenAIGatewayService) openAIWSIngressPreviousResponseRecoveryEnabled() bool {
-	if s != nil && s.cfg != nil {
-		return s.cfg.Gateway.OpenAIWS.IngressPreviousResponseRecoveryEnabled
-	}
-	return true
 }
 
 func (s *OpenAIGatewayService) openAIWSReadTimeout() time.Duration {

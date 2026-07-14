@@ -65,16 +65,16 @@ func resolveOpenAIWSSessionHeaders(c *gin.Context, promptCacheKey string) openAI
 		ConversationSource: "none",
 	}
 	if c != nil && c.Request != nil {
-		if sessionID := strings.TrimSpace(c.Request.Header.Get("session_id")); sessionID != "" {
+		if sessionID, source := firstOpenAIWSSessionHeader(c.Request.Header, "session_id", "session-id"); sessionID != "" {
 			resolution.SessionID = sessionID
-			resolution.SessionSource = "header_session_id"
+			resolution.SessionSource = "header_" + strings.ReplaceAll(source, "-", "_")
 		}
-		if conversationID := strings.TrimSpace(c.Request.Header.Get("conversation_id")); conversationID != "" {
+		if conversationID, source := firstOpenAIWSSessionHeader(c.Request.Header, "conversation_id", "conversation-id", "thread_id", "thread-id"); conversationID != "" {
 			resolution.ConversationID = conversationID
-			resolution.ConversationSource = "header_conversation_id"
+			resolution.ConversationSource = "header_" + strings.ReplaceAll(source, "-", "_")
 			if resolution.SessionID == "" {
 				resolution.SessionID = conversationID
-				resolution.SessionSource = "header_conversation_id"
+				resolution.SessionSource = resolution.ConversationSource
 			}
 		}
 	}
@@ -87,6 +87,15 @@ func resolveOpenAIWSSessionHeaders(c *gin.Context, promptCacheKey string) openAI
 		}
 	}
 	return resolution
+}
+
+func firstOpenAIWSSessionHeader(headers http.Header, names ...string) (string, string) {
+	for _, name := range names {
+		if value := strings.TrimSpace(headers.Get(name)); value != "" {
+			return value, name
+		}
+	}
+	return "", ""
 }
 
 func shouldLogOpenAIWSEvent(idx int, eventType string) bool {

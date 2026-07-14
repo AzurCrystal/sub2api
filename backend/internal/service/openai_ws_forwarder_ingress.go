@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,79 @@ func (s *OpenAIGatewayService) openAIWSIngressInterTurnIdleTimeout() time.Durati
 	return time.Duration(s.cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds) * time.Second
 }
 
+func (s *OpenAIGatewayService) openAIWSIngressSessionSoftMaxAge() time.Duration {
+	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds > 0 {
+		return time.Duration(s.cfg.Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds) * time.Second
+	}
+	return 55 * time.Minute
+}
+
+func (s *OpenAIGatewayService) openAIWSIngressPrewarmMaxIdle() time.Duration {
+	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds > 0 {
+		return time.Duration(s.cfg.Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds) * time.Second
+	}
+	return 90 * time.Second
+}
+
+// The configured value is the upper bound. A stable per-connection jitter in
+// [10/11*max, max] spreads reconnects across the final five minutes of the
+// default 55-minute window.
+func openAIWSIngressSessionSoftLimit(connID string, maxAge time.Duration) time.Duration {
+	if maxAge <= 0 {
+		return 0
+	}
+	minAge := maxAge * 10 / 11
+	window := maxAge - minAge
+	if window <= 0 {
+		return maxAge
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.TrimSpace(connID)))
+	return minAge + time.Duration(uint64(h.Sum32())%uint64(window+1))
+}
+
+func openAIWSIngressGenerateDisabled(payload []byte) bool {
+	generate := gjson.GetBytes(payload, "generate")
+	return generate.Exists() && generate.Type == gjson.False
+}
+
+const openAIWSConnectionLimitMessage = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+
+func buildOpenAIWSConnectionLimitEvent() []byte {
+	return []byte(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}}`)
+}
+
+func buildOpenAIWSReconnectRequiredEvent(message string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"type":   "error",
+		"status": http.StatusServiceUnavailable,
+		"error": map[string]any{
+			"type":    "server_error",
+			"code":    "websocket_connection_unavailable",
+			"message": strings.TrimSpace(message),
+		},
+	})
+	if err != nil {
+		return []byte(`{"type":"error","status":503,"error":{"type":"server_error","code":"websocket_connection_unavailable","message":"Upstream websocket is unavailable; reconnect with full context."}}`)
+	}
+	return payload
+}
+
+func buildOpenAIWSConcurrentResponseEvent(code, message string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    "invalid_request_error",
+			"code":    strings.TrimSpace(code),
+			"message": strings.TrimSpace(message),
+		},
+	})
+	if err != nil {
+		return []byte(`{"type":"error","error":{"type":"invalid_request_error","code":"websocket_protocol_error","message":"Invalid WebSocket request."}}`)
+	}
+	return payload
+}
+
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	ctx context.Context,
 	c *gin.Context,
@@ -33,7 +107,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	token string,
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
-) error {
+) (returnErr error) {
 	if s == nil {
 		return errors.New("service is nil")
 	}
@@ -420,7 +494,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	turnState := strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 	stateStore := s.getOpenAIWSStateStore()
 	groupID := getOpenAIGroupIDFromContext(c)
-	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
 	sessionHash := ""
 	preferredConnID := ""
 	storeDisabled := false
@@ -581,6 +654,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 	}
 
+	clientActor := newOpenAIWSIngressClientActor(context.WithoutCancel(ctx), clientConn)
+	clientActor.Start(true)
+	defer func() {
+		// Cancelling an active coder/websocket.Read closes the transport. On an
+		// error, leave the reader alive until the handler sends the typed close;
+		// readLoop then self-cancels the actor after receiving that close. Normal
+		// returns already observed a peer disconnect and can be joined directly.
+		if returnErr == nil {
+			clientActor.Stop()
+		}
+	}()
+
 	wsHeaders, _, buildHdrErr := s.buildOpenAIWSHeaders(ctx, c, account, token, wsDecision, isCodexCLI, turnState, strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader)), firstPayload.promptCacheKey)
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
@@ -656,15 +741,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	agentTaskRecoveryTried := false
-	var acquireTurnLease func(int, string, bool) (*openAIWSConnLease, error)
-	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool) (*openAIWSConnLease, error) {
+	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
+	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
 		req.PreferredConnID = strings.TrimSpace(preferred)
 		req.ForcePreferredConn = forcePreferredConn
 		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文。
-		req.ForceNewConn = dedicatedMode
+		req.ForceNewConn = dedicatedMode || forceNewConn
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
-		lease, acquireErr := pool.Acquire(acquireCtx, req)
+		lease, acquireErr := pool.AcquireIngressSession(acquireCtx, req, s.openAIWSIngressPrewarmMaxIdle())
 		acquireCancel()
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
@@ -672,7 +757,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 			}
-			return acquireTurnLease(turn, preferred, forcePreferredConn)
+			return acquireTurnLease(turn, preferred, forcePreferredConn, forceNewConn)
 		}
 		if acquireErr != nil {
 			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, ingressSessionOriginalModel)
@@ -701,10 +786,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			var dialErr *openAIWSDialError
 			if errors.As(acquireErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 				s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(acquireErr.Error()))
-				return nil, &UpstreamFailoverError{
-					StatusCode:      http.StatusTooManyRequests,
-					ResponseHeaders: cloneHeader(dialErr.ResponseHeaders),
-				}
+				return nil, NewOpenAIWSClientCloseError(
+					coderws.StatusTryAgainLater,
+					"upstream rate limit exceeded; reconnect to retry",
+					acquireErr,
+				)
 			}
 			if errors.Is(acquireErr, errOpenAIWSPreferredConnUnavailable) {
 				return nil, NewOpenAIWSClientCloseError(
@@ -748,9 +834,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return lease, nil
 	}
 
-	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string) (*OpenAIForwardResult, error) {
+	clientDisconnectedAfterTurn := false
+	sendAndRelay := func(turn int, lease *openAIWSConnLease, upstreamActor *openAIWSIngressUpstreamActor, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string) (*OpenAIForwardResult, error) {
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
+		}
+		if upstreamActor == nil {
+			return nil, errors.New("upstream websocket reader is nil")
 		}
 		turnStart := time.Now()
 		wroteDownstream := false
@@ -780,15 +870,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		turnPreviousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(turnPreviousResponseID)
 		turnPromptCacheKey := openAIWSPayloadStringFromRaw(payload, "prompt_cache_key")
 		turnStoreDisabled := s.isOpenAIWSStoreDisabledInRequestRaw(payload, account)
-		turnHasFunctionCallOutput := openAIWSRawPayloadHasToolCallOutput(payload)
 		eventCount := 0
 		tokenEventCount := 0
 		terminalEventCount := 0
-		replayCollector := &openAIWSToolCallReplayCollector{}
 		firstEventType := ""
 		lastEventType := ""
 		needModelReplace := false
 		clientDisconnected := false
+		clientDisconnectedAfterTurn = false
+		var drainCtx context.Context
+		var cancelDrain context.CancelFunc
 		mappedModel := ""
 		var mappedModelBytes []byte
 		if originalModel != "" {
@@ -799,7 +890,47 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		for {
-			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
+			var upstreamMessage []byte
+			var readErr error
+			if clientDisconnected {
+				upstreamMessage, readErr = upstreamActor.Next(drainCtx, 0)
+			} else {
+				var clientEvent *openAIWSIngressClientEvent
+				upstreamMessage, clientEvent, readErr = readOpenAIWSIngressUpstream(
+					ctx,
+					upstreamActor,
+					clientActor,
+					0,
+				)
+				if clientEvent != nil {
+					if clientEvent.disconnected {
+						clientDisconnected = true
+						drainCtx, cancelDrain = context.WithTimeout(context.WithoutCancel(ctx), openAIWSIngressUpstreamDrainLimit)
+						defer cancelDrain()
+						closeStatus, closeReason := summarizeOpenAIWSReadCloseError(clientEvent.err)
+						logOpenAIWSModeInfo(
+							"ingress_ws_client_disconnected_drain account_id=%d turn=%d conn_id=%s close_status=%s close_reason=%s drain_timeout_ms=%d",
+							account.ID,
+							turn,
+							truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
+							closeStatus,
+							truncateOpenAIWSLogValue(closeReason, openAIWSHeaderValueMaxLen),
+							openAIWSIngressUpstreamDrainLimit.Milliseconds(),
+						)
+						continue
+					}
+					code := "websocket_protocol_error"
+					message := strings.TrimSpace(clientEvent.err.Error())
+					var protocolErr *openAIWSIngressProtocolError
+					if errors.As(clientEvent.err, &protocolErr) {
+						code = protocolErr.code
+						message = protocolErr.message
+					}
+					_ = writeClientMessage(buildOpenAIWSConcurrentResponseEvent(code, message))
+					lease.MarkBroken()
+					return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, message, clientEvent.err)
+				}
+			}
 			if readErr != nil {
 				lease.MarkBroken()
 				return nil, wrapOpenAIWSIngressTurnError(
@@ -830,77 +961,68 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw)
 				fallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				errCode, errType, errMessage := summarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-				recoverablePrevNotFound := fallbackReason == openAIWSIngressStagePreviousResponseNotFound &&
-					turnPreviousResponseID != "" &&
-					!turnHasFunctionCallOutput &&
-					s.openAIWSIngressPreviousResponseRecoveryEnabled() &&
-					!wroteDownstream
-				if recoverablePrevNotFound {
-					// 可恢复场景使用非 error 关键字日志，避免被 LegacyPrintf 误判为 ERROR 级别。
-					logOpenAIWSModeInfo(
-						"ingress_ws_prev_response_recoverable account_id=%d turn=%d conn_id=%s idx=%d reason=%s code=%s type=%s message=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s store_disabled=%v has_prompt_cache_key=%v",
-						account.ID,
-						turn,
-						truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
-						eventCount,
-						truncateOpenAIWSLogValue(fallbackReason, openAIWSLogValueMaxLen),
-						errCode,
-						errType,
-						errMessage,
-						truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
-						normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
-						turnStoreDisabled,
-						turnPromptCacheKey != "",
-					)
-				} else {
-					logOpenAIWSModeInfo(
-						"ingress_ws_error_event account_id=%d turn=%d conn_id=%s idx=%d fallback_reason=%s err_code=%s err_type=%s err_message=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s store_disabled=%v has_prompt_cache_key=%v",
-						account.ID,
-						turn,
-						truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
-						eventCount,
-						truncateOpenAIWSLogValue(fallbackReason, openAIWSLogValueMaxLen),
-						errCode,
-						errType,
-						errMessage,
-						truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
-						normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
-						turnStoreDisabled,
-						turnPromptCacheKey != "",
-					)
-				}
-				// previous_response_not_found 在 ingress 模式支持单次恢复重试：
-				// 不把该 error 直接下发客户端，而是由上层去掉 previous_response_id 后重放当前 turn。
-				if recoverablePrevNotFound {
+				previousResponseRejected := fallbackReason == openAIWSIngressStagePreviousResponseNotFound &&
+					turnPreviousResponseID != ""
+				logOpenAIWSModeInfo(
+					"ingress_ws_error_event account_id=%d turn=%d conn_id=%s idx=%d fallback_reason=%s err_code=%s err_type=%s err_message=%s previous_response_id=%s previous_response_id_kind=%s response_id=%s store_disabled=%v has_prompt_cache_key=%v",
+					account.ID,
+					turn,
+					truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
+					eventCount,
+					truncateOpenAIWSLogValue(fallbackReason, openAIWSLogValueMaxLen),
+					errCode,
+					errType,
+					errMessage,
+					truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+					normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
+					truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+					turnStoreDisabled,
+					turnPromptCacheKey != "",
+				)
+				if previousResponseRejected {
+					// A continuation ID is part of this socket's fixed lineage. Never
+					// drop it, swap sockets, or replay a synthesized history.
+					if !clientDisconnected {
+						if writeErr := writeClientMessage(upstreamMessage); writeErr != nil {
+							if isOpenAIWSClientDisconnectError(writeErr) {
+								clientDisconnected = true
+							} else {
+								return nil, wrapOpenAIWSIngressTurnError(
+									"write_client",
+									fmt.Errorf("write client websocket error event: %w", writeErr),
+									wroteDownstream,
+								)
+							}
+						} else {
+							wroteDownstream = true
+						}
+					}
 					lease.MarkBroken()
 					errMsg := strings.TrimSpace(errMsgRaw)
 					if errMsg == "" {
 						errMsg = "previous response not found"
 					}
-					return nil, wrapOpenAIWSIngressTurnError(
-						openAIWSIngressStagePreviousResponseNotFound,
+					return nil, NewOpenAIWSClientCloseError(
+						coderws.StatusPolicyViolation,
+						"upstream rejected response state; reconnect with full context",
 						errors.New(errMsg),
-						false,
 					)
-				}
-				if !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
-					lease.MarkBroken()
-					return nil, &UpstreamFailoverError{
-						StatusCode:      http.StatusTooManyRequests,
-						ResponseBody:    append([]byte(nil), upstreamMessage...),
-						ResponseHeaders: cloneHeader(lease.HandshakeHeaders()),
-					}
 				}
 			}
 			isTokenEvent := isOpenAIWSTokenEvent(eventType)
 			if isTokenEvent {
 				tokenEventCount++
 			}
-			isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
+			// OpenAI emits request-scoped failures as a top-level error event with
+			// no later response.failed frame. Treat it as a turn boundary while
+			// keeping the healthy fixed-lineage socket available for the next turn.
+			isTerminalEvent := isOpenAIWSTerminalEvent(eventType) || eventType == "error"
 			if isTerminalEvent {
 				terminalEventCount++
+				// Open the bounded queue before forwarding terminal. A client can
+				// only observe the terminal after this state transition, avoiding a
+				// race that would reject the next valid response.create.
+				clientActor.EndTurn()
 			}
 			if firstTokenMs == nil && isTokenEvent {
 				ms := int(time.Since(turnStart).Milliseconds())
@@ -933,10 +1055,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						upstreamMessage = corrected
 					}
 				}
-				replayCollector.AddEvent(eventType, upstreamMessage)
 				if err := writeClientMessage(upstreamMessage); err != nil {
 					if isOpenAIWSClientDisconnectError(err) {
 						clientDisconnected = true
+						if cancelDrain == nil {
+							drainCtx, cancelDrain = context.WithTimeout(context.WithoutCancel(ctx), openAIWSIngressUpstreamDrainLimit)
+							defer cancelDrain()
+						}
 						closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
 						logOpenAIWSModeInfo(
 							"ingress_ws_client_disconnected_drain account_id=%d turn=%d conn_id=%s close_status=%s close_reason=%s",
@@ -963,6 +1088,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
 				if clientDisconnected {
 					lease.MarkBroken()
+					clientDisconnectedAfterTurn = true
+				}
+				if eventType == "error" {
+					_, _, errMessage := parseOpenAIWSErrorEventFields(upstreamMessage)
+					if strings.TrimSpace(errMessage) == "" {
+						errMessage = "upstream websocket request failed"
+					}
+					return nil, wrapOpenAIWSIngressTurnError(
+						openAIWSIngressStageUpstreamErrorEvent,
+						errors.New(errMessage),
+						wroteDownstream,
+					)
 				}
 				firstTokenMsValue := -1
 				if firstTokenMs != nil {
@@ -996,13 +1133,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					Stream:                reqStream,
 					OpenAIWSMode:          true,
 					UpstreamTerminalEvent: terminalEvent,
+					Warmup:                openAIWSIngressGenerateDisabled(payload),
 					ResponseHeaders:       lease.HandshakeHeaders(),
 					Duration:              time.Since(turnStart),
 					FirstTokenMs:          firstTokenMs,
-				}
-				if replayInput := replayCollector.Items(); len(replayInput) > 0 {
-					result.wsReplayInput = replayInput
-					result.wsReplayInputExists = true
 				}
 				if imageCount > 0 {
 					result.ImageCount = imageCount
@@ -1022,13 +1156,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	currentImageSizeTier := firstPayload.imageSizeTier
 	currentImageInputSize := firstPayload.imageInputSize
 	currentPayloadBytes := firstPayload.payloadBytes
-	isStrictAffinityTurn := func(payload []byte) bool {
-		if !storeDisabled {
-			return false
-		}
-		return strings.TrimSpace(openAIWSPayloadStringFromRaw(payload, "previous_response_id")) != ""
-	}
 	var sessionLease *openAIWSConnLease
+	var sessionUpstreamActor *openAIWSIngressUpstreamActor
 	sessionConnID := ""
 	pinnedSessionConnID := ""
 	unpinSessionConn := func(connID string) {
@@ -1055,19 +1184,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			pinnedSessionConnID = connID
 		}
 	}
-	// lastTurnClean 标记最后一轮 sendAndRelay 是否正常完成（收到终端事件且客户端未断连）。
-	// 所有异常路径（读写错误、error 事件、客户端断连）已在各自分支或上层（L3403）中 MarkBroken，
-	// 因此 releaseSessionLease 中只需在非正常结束时 MarkBroken。
-	lastTurnClean := false
 	releaseSessionLease := func() {
 		if sessionLease == nil {
 			return
 		}
-		if !lastTurnClean {
-			sessionLease.MarkBroken()
-		}
 		unpinSessionConn(sessionConnID)
-		sessionLease.Release()
+		// An ingress socket contains connection-local response state. Never
+		// return it to the general pool where another user/session can acquire it.
+		sessionLease.Destroy()
+		if sessionUpstreamActor != nil {
+			sessionUpstreamActor.Stop()
+			sessionUpstreamActor = nil
+		}
 		if debugEnabled {
 			logOpenAIWSModeDebug(
 				"ingress_ws_upstream_released account_id=%d conn_id=%s",
@@ -1077,25 +1205,40 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 	}
 	defer releaseSessionLease()
+	sessionSoftLimitRemaining := func(now time.Time) (time.Duration, bool) {
+		if sessionLease == nil {
+			return 0, false
+		}
+		limit := openAIWSIngressSessionSoftLimit(sessionConnID, s.openAIWSIngressSessionSoftMaxAge())
+		if limit <= 0 {
+			return 0, false
+		}
+		return limit - sessionLease.Age(now), true
+	}
+	closeForConnectionLimit := func() error {
+		if writeErr := writeClientMessage(buildOpenAIWSConnectionLimitEvent()); writeErr != nil {
+			if isOpenAIWSClientDisconnectError(writeErr) {
+				return nil
+			}
+			return fmt.Errorf("write websocket connection limit event: %w", writeErr)
+		}
+		return NewOpenAIWSClientCloseError(
+			coderws.StatusTryAgainLater,
+			openAIWSConnectionLimitMessage,
+			nil,
+		)
+	}
+	closeForUpstreamUnavailable := func(cause error) error {
+		const message = "Upstream websocket is unavailable; reconnect with full context."
+		if writeErr := writeClientMessage(buildOpenAIWSReconnectRequiredEvent(message)); writeErr != nil && !isOpenAIWSClientDisconnectError(writeErr) {
+			return fmt.Errorf("write websocket reconnect event: %w", writeErr)
+		}
+		return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, message, cause)
+	}
 
 	turn := 1
-	turnRetry := 0
-	turnPrevRecoveryTried := false
 	lastTurnFinishedAt := time.Time{}
 	lastTurnResponseID := ""
-	lastTurnPayload := []byte(nil)
-	var lastTurnStrictState *openAIWSIngressPreviousTurnStrictState
-	lastTurnReplayInput := []json.RawMessage(nil)
-	lastTurnReplayInputExists := false
-	currentTurnReplayInput := []json.RawMessage(nil)
-	currentTurnReplayInputExists := false
-	skipBeforeTurn := false
-	hasCurrentOrReplayFunctionCallOutput := func(payload []byte) bool {
-		if openAIWSRawPayloadHasToolCallOutput(payload) {
-			return true
-		}
-		return currentTurnReplayInputExists && openAIWSRawItemsHasFunctionCallOutput(currentTurnReplayInput)
-	}
 	resetSessionLease := func(markBroken bool) {
 		if sessionLease == nil {
 			return
@@ -1108,111 +1251,56 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		sessionConnID = ""
 		preferredConnID = ""
 	}
-	recoverIngressPrevResponseNotFound := func(relayErr error, turn int, connID string) bool {
-		if !isOpenAIWSIngressPreviousResponseNotFound(relayErr) {
-			return false
+	installSessionLease := func(lease *openAIWSConnLease) {
+		sessionLease = lease
+		sessionConnID = strings.TrimSpace(sessionLease.ConnID())
+		sessionUpstreamActor = newOpenAIWSIngressUpstreamActor(context.WithoutCancel(ctx), sessionLease)
+		sessionUpstreamActor.Start()
+		if storeDisabled {
+			pinSessionConn(sessionConnID)
+		} else {
+			unpinSessionConn(sessionConnID)
 		}
-		if turnPrevRecoveryTried || !s.openAIWSIngressPreviousResponseRecoveryEnabled() {
-			return false
-		}
-		// 携带 function_call_output 的请求不能丢弃 previous_response_id：
-		// 上游 API 需要 response chain 来匹配 tool_result 与之前的 tool_use，
-		// 丢弃后会导致 "No tool call found for function call output" 400 错误。
-		if hasCurrentOrReplayFunctionCallOutput(currentPayload) {
-			return false
-		}
-		if isStrictAffinityTurn(currentPayload) {
-			// Layer 2：严格亲和链路命中 previous_response_not_found 时，降级为“去掉 previous_response_id 后重放一次”。
-			// 该错误说明续链锚点已失效，继续 strict fail-close 只会直接中断本轮请求。
-			logOpenAIWSModeInfo(
-				"ingress_ws_prev_response_recovery_layer2 account_id=%d turn=%d conn_id=%s store_disabled_conn_mode=%s action=drop_previous_response_id_retry",
-				account.ID,
-				turn,
-				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				normalizeOpenAIWSLogValue(storeDisabledConnMode),
-			)
-		}
-		turnPrevRecoveryTried = true
-		updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
-		if dropErr != nil || !removed {
-			reason := "not_removed"
-			if dropErr != nil {
-				reason = "drop_error"
-			}
-			logOpenAIWSModeInfo(
-				"ingress_ws_prev_response_recovery_skip account_id=%d turn=%d conn_id=%s reason=%s",
-				account.ID,
-				turn,
-				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				normalizeOpenAIWSLogValue(reason),
-			)
-			return false
-		}
-		updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
-			updatedPayload,
-			currentTurnReplayInput,
-			currentTurnReplayInputExists,
-		)
-		if setInputErr != nil {
-			logOpenAIWSModeInfo(
-				"ingress_ws_prev_response_recovery_skip account_id=%d turn=%d conn_id=%s reason=set_full_input_error cause=%s",
-				account.ID,
-				turn,
-				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
-			)
-			return false
-		}
-		logOpenAIWSModeInfo(
-			"ingress_ws_prev_response_recovery account_id=%d turn=%d conn_id=%s action=drop_previous_response_id retry=1",
-			account.ID,
-			turn,
-			truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-		)
-		currentPayload = updatedWithInput
-		currentPayloadBytes = len(updatedWithInput)
-		resetSessionLease(true)
-		skipBeforeTurn = true
-		return true
 	}
-	retryIngressTurn := func(relayErr error, turn int, connID string) bool {
-		if !isOpenAIWSIngressTurnRetryable(relayErr) || turnRetry >= 1 {
-			return false
+	acquireSessionLease := func(turn int, preferred string, forcePreferredConn bool) error {
+		lease, acquireErr := acquireTurnLease(turn, preferred, forcePreferredConn, false)
+		if acquireErr != nil {
+			return acquireErr
 		}
-		if isStrictAffinityTurn(currentPayload) {
+		installSessionLease(lease)
+		if !lease.Reused() {
+			return nil
+		}
+		if pingErr := lease.PingWithTimeout(openAIWSConnHealthCheckTO); pingErr == nil {
+			return nil
+		} else {
 			logOpenAIWSModeInfo(
-				"ingress_ws_turn_retry_skip account_id=%d turn=%d conn_id=%s reason=strict_affinity",
+				"ingress_ws_prewarm_ping_fail account_id=%d turn=%d conn_id=%s action=destroy_and_fresh_dial cause=%s",
 				account.ID,
 				turn,
-				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(pingErr.Error(), openAIWSLogValueMaxLen),
 			)
-			return false
 		}
-		turnRetry++
-		logOpenAIWSModeInfo(
-			"ingress_ws_turn_retry account_id=%d turn=%d retry=%d reason=%s conn_id=%s",
-			account.ID,
-			turn,
-			turnRetry,
-			truncateOpenAIWSLogValue(openAIWSIngressTurnRetryReason(relayErr), openAIWSLogValueMaxLen),
-			truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-		)
 		resetSessionLease(true)
-		skipBeforeTurn = true
-		return true
+		lease, acquireErr = acquireTurnLease(turn, preferred, forcePreferredConn, true)
+		if acquireErr != nil {
+			return acquireErr
+		}
+		installSessionLease(lease)
+		return nil
 	}
 	for {
-		if turn > 1 && !skipBeforeTurn && hooks != nil && hooks.BeforeRequest != nil {
+		if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
 			if err := hooks.BeforeRequest(turn, currentPayload, currentOriginalModel); err != nil {
 				return err
 			}
 		}
-		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
+		if hooks != nil && hooks.BeforeTurn != nil {
 			if err := hooks.BeforeTurn(turn); err != nil {
 				return err
 			}
 		}
-		skipBeforeTurn = false
 		currentPreviousResponseID := openAIWSPayloadStringFromRaw(currentPayload, "previous_response_id")
 		expectedPrev := strings.TrimSpace(lastTurnResponseID)
 		toolSignals := ToolContinuationSignals{
@@ -1224,7 +1312,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				toolSignals = AnalyzeToolContinuationSignals(currentReqBody)
 			}
 		}
-		hasFunctionCallOutput := toolSignals.HasFunctionCallOutput
 		// store=false + function_call_output 场景必须有续链锚点。
 		// 若客户端未传 previous_response_id，优先回填上一轮响应 ID，避免上游报 call_id 无法关联。
 		if shouldInferIngressFunctionCallOutputPreviousResponseID(
@@ -1257,129 +1344,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				)
 			}
 		}
-		nextReplayInput, nextReplayInputExists, replayInputErr := buildOpenAIWSReplayInputSequence(
-			lastTurnReplayInput,
-			lastTurnReplayInputExists,
-			currentPayload,
-			currentPreviousResponseID != "",
-		)
-		if replayInputErr != nil {
-			logOpenAIWSModeInfo(
-				"ingress_ws_replay_input_skip account_id=%d turn=%d conn_id=%s reason=build_error cause=%s",
-				account.ID,
-				turn,
-				truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(replayInputErr.Error(), openAIWSLogValueMaxLen),
-			)
-			currentTurnReplayInput = nil
-			currentTurnReplayInputExists = false
-		} else {
-			currentTurnReplayInput = nextReplayInput
-			currentTurnReplayInputExists = nextReplayInputExists
-		}
-		replayHasFunctionCallOutput := currentTurnReplayInputExists &&
-			openAIWSRawItemsHasFunctionCallOutput(currentTurnReplayInput)
-		hasFunctionCallOutput = hasFunctionCallOutput || replayHasFunctionCallOutput
-		if storeDisabled && turn > 1 && currentPreviousResponseID != "" {
-			shouldKeepPreviousResponseID := false
-			strictReason := ""
-			var strictErr error
-			if lastTurnStrictState != nil {
-				shouldKeepPreviousResponseID, strictReason, strictErr = shouldKeepIngressPreviousResponseIDWithStrictState(
-					lastTurnStrictState,
-					currentPayload,
-					lastTurnResponseID,
-					hasFunctionCallOutput,
-				)
-			} else {
-				shouldKeepPreviousResponseID, strictReason, strictErr = shouldKeepIngressPreviousResponseID(
-					lastTurnPayload,
-					currentPayload,
-					lastTurnResponseID,
-					hasFunctionCallOutput,
-				)
-			}
-			if strictErr != nil {
-				logOpenAIWSModeInfo(
-					"ingress_ws_prev_response_strict_eval account_id=%d turn=%d conn_id=%s action=keep_previous_response_id reason=%s cause=%s previous_response_id=%s expected_previous_response_id=%s has_function_call_output=%v",
-					account.ID,
-					turn,
-					truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-					normalizeOpenAIWSLogValue(strictReason),
-					truncateOpenAIWSLogValue(strictErr.Error(), openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-					truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
-					hasFunctionCallOutput,
-				)
-			} else if !shouldKeepPreviousResponseID {
-				updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
-				if dropErr != nil || !removed {
-					dropReason := "not_removed"
-					if dropErr != nil {
-						dropReason = "drop_error"
-					}
-					logOpenAIWSModeInfo(
-						"ingress_ws_prev_response_strict_eval account_id=%d turn=%d conn_id=%s action=keep_previous_response_id reason=%s drop_reason=%s previous_response_id=%s expected_previous_response_id=%s has_function_call_output=%v",
-						account.ID,
-						turn,
-						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-						normalizeOpenAIWSLogValue(strictReason),
-						normalizeOpenAIWSLogValue(dropReason),
-						truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-						truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
-						hasFunctionCallOutput,
-					)
-				} else {
-					updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
-						updatedPayload,
-						currentTurnReplayInput,
-						currentTurnReplayInputExists,
-					)
-					if setInputErr != nil {
-						logOpenAIWSModeInfo(
-							"ingress_ws_prev_response_strict_eval account_id=%d turn=%d conn_id=%s action=keep_previous_response_id reason=%s drop_reason=set_full_input_error previous_response_id=%s expected_previous_response_id=%s cause=%s has_function_call_output=%v",
-							account.ID,
-							turn,
-							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-							normalizeOpenAIWSLogValue(strictReason),
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
-							hasFunctionCallOutput,
-						)
-					} else {
-						currentPayload = updatedWithInput
-						currentPayloadBytes = len(updatedWithInput)
-						logOpenAIWSModeInfo(
-							"ingress_ws_prev_response_strict_eval account_id=%d turn=%d conn_id=%s action=drop_previous_response_id_full_create reason=%s previous_response_id=%s expected_previous_response_id=%s has_function_call_output=%v",
-							account.ID,
-							turn,
-							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-							normalizeOpenAIWSLogValue(strictReason),
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
-							hasFunctionCallOutput,
-						)
-						currentPreviousResponseID = ""
-					}
-				}
-			}
-		}
-		forcePreferredConn := isStrictAffinityTurn(currentPayload)
 		if sessionLease == nil {
-			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn)
-			if acquireErr != nil {
+			if acquireErr := acquireSessionLease(turn, preferredConnID, false); acquireErr != nil {
 				return fmt.Errorf("acquire upstream websocket: %w", acquireErr)
 			}
-			sessionLease = acquiredLease
-			sessionConnID = strings.TrimSpace(sessionLease.ConnID())
-			if storeDisabled {
-				pinSessionConn(sessionConnID)
-			} else {
-				unpinSessionConn(sessionConnID)
-			}
 		}
-		shouldPreflightPing := turn > 1 && sessionLease != nil && sessionLease.SupportsIdlePingWithoutReader() && turnRetry == 0
+		shouldPreflightPing := turn > 1 && sessionLease != nil && sessionUpstreamActor != nil
 		if shouldPreflightPing && openAIWSIngressPreflightPingIdle > 0 && !lastTurnFinishedAt.IsZero() {
 			if time.Since(lastTurnFinishedAt) < openAIWSIngressPreflightPingIdle {
 				shouldPreflightPing = false
@@ -1394,96 +1364,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 					truncateOpenAIWSLogValue(pingErr.Error(), openAIWSLogValueMaxLen),
 				)
-				if forcePreferredConn {
-					// 携带 function_call_output 的请求不能丢弃 previous_response_id：
-					// 上游 API 需要 response chain 来匹配 tool_result 与之前的 tool_use，
-					// 除非 replay input 已经包含与每个 tool_result 匹配的 tool_use 上下文。
-					hasFCOutput := hasFunctionCallOutput
-					hasReplayToolContext := hasFCOutput &&
-						currentTurnReplayInputExists &&
-						openAIWSRawItemsHaveToolCallContextForOutputs(currentTurnReplayInput)
-					if !turnPrevRecoveryTried && currentPreviousResponseID != "" && (!hasFCOutput || hasReplayToolContext) {
-						updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
-						if dropErr != nil || !removed {
-							reason := "not_removed"
-							if dropErr != nil {
-								reason = "drop_error"
-							}
-							logOpenAIWSModeInfo(
-								"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=%s previous_response_id=%s",
-								account.ID,
-								turn,
-								truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-								normalizeOpenAIWSLogValue(reason),
-								truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							)
-						} else {
-							updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
-								updatedPayload,
-								currentTurnReplayInput,
-								currentTurnReplayInputExists,
-							)
-							if setInputErr != nil {
-								logOpenAIWSModeInfo(
-									"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=set_full_input_error previous_response_id=%s cause=%s",
-									account.ID,
-									turn,
-									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
-								)
-							} else {
-								logOpenAIWSModeInfo(
-									"ingress_ws_preflight_ping_recovery account_id=%d turn=%d conn_id=%s action=drop_previous_response_id_retry previous_response_id=%s has_function_call_output=%v has_replay_tool_context=%v",
-									account.ID,
-									turn,
-									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-									hasFCOutput,
-									hasReplayToolContext,
-								)
-								turnPrevRecoveryTried = true
-								currentPayload = updatedWithInput
-								currentPayloadBytes = len(updatedWithInput)
-								resetSessionLease(true)
-								skipBeforeTurn = true
-								continue
-							}
-						}
-					}
-					if hasFCOutput && currentPreviousResponseID != "" {
-						reason := "function_call_output_missing_replay_context"
-						if hasReplayToolContext {
-							reason = "function_call_output_replay_not_applied"
-						}
-						logOpenAIWSModeInfo(
-							"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=%s action=fail_close previous_response_id=%s has_replay_tool_context=%v",
-							account.ID,
-							turn,
-							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-							reason,
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							hasReplayToolContext,
-						)
-					}
-					resetSessionLease(true)
-					return NewOpenAIWSClientCloseError(
-						coderws.StatusPolicyViolation,
-						"upstream continuation connection is unavailable; please restart the conversation",
-						pingErr,
-					)
-				}
 				resetSessionLease(true)
-
-				acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn)
-				if acquireErr != nil {
-					return fmt.Errorf("acquire upstream websocket after preflight ping fail: %w", acquireErr)
-				}
-				sessionLease = acquiredLease
-				sessionConnID = strings.TrimSpace(sessionLease.ConnID())
-				if storeDisabled {
-					pinSessionConn(sessionConnID)
-				}
+				return closeForUpstreamUnavailable(pingErr)
 			}
 		}
 		connID := sessionConnID
@@ -1509,72 +1391,101 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 
-		result, relayErr := sendAndRelay(turn, sessionLease, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize)
+		result, relayErr := sendAndRelay(turn, sessionLease, sessionUpstreamActor, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize)
+		upstreamErrorTurn := false
 		if relayErr != nil {
-			lastTurnClean = false
-			if recoverIngressPrevResponseNotFound(relayErr, turn, connID) {
-				continue
+			if isOpenAIWSIngressUpstreamErrorEvent(relayErr) {
+				finalErr := unwrapOpenAIWSIngressTurnError(relayErr)
+				if hooks != nil && hooks.AfterTurn != nil {
+					hooks.AfterTurn(turn, nil, finalErr)
+				}
+				upstreamErrorTurn = true
+			} else {
+				finalErr := unwrapOpenAIWSIngressTurnError(relayErr)
+				if hooks != nil && hooks.AfterTurn != nil {
+					hooks.AfterTurn(turn, nil, finalErr)
+				}
+				sessionLease.MarkBroken()
+				return finalErr
 			}
-			if retryIngressTurn(relayErr, turn, connID) {
-				continue
-			}
-			finalErr := relayErr
-			if unwrapped := errors.Unwrap(relayErr); unwrapped != nil {
-				finalErr = unwrapped
-			}
-			if hooks != nil && hooks.AfterTurn != nil {
-				hooks.AfterTurn(turn, nil, finalErr)
-			}
-			sessionLease.MarkBroken()
-			return finalErr
 		}
-		turnRetry = 0
-		turnPrevRecoveryTried = false
 		lastTurnFinishedAt = time.Now()
-		lastTurnClean = true
-		if hooks != nil && hooks.AfterTurn != nil {
-			hooks.AfterTurn(turn, result, nil)
+		if !upstreamErrorTurn {
+			if hooks != nil && hooks.AfterTurn != nil {
+				hooks.AfterTurn(turn, result, nil)
+			}
+			if result == nil {
+				return errors.New("websocket turn result is nil")
+			}
+			responseID := strings.TrimSpace(result.RequestID)
+			lastTurnResponseID = responseID
+			if responseID != "" && stateStore != nil {
+				ttl := s.openAIWSResponseStickyTTL()
+				logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, stateStore.BindResponseAccount(ctx, groupID, responseID, account.ID, ttl))
+				stateStore.BindResponseConn(responseID, connID, ttl)
+			}
+			if stateStore != nil && storeDisabled && sessionHash != "" {
+				stateStore.BindSessionConn(groupID, sessionHash, connID, s.openAIWSSessionStickyTTL())
+			}
+			if connID != "" {
+				preferredConnID = connID
+			}
 		}
-		if result == nil {
-			return errors.New("websocket turn result is nil")
+
+		if clientDisconnectedAfterTurn {
+			return nil
 		}
-		responseID := strings.TrimSpace(result.RequestID)
-		lastTurnResponseID = responseID
-		lastTurnPayload = cloneOpenAIWSPayloadBytes(currentPayload)
-		lastTurnReplayInput = cloneOpenAIWSRawMessages(currentTurnReplayInput)
-		lastTurnReplayInputExists = currentTurnReplayInputExists
-		if result.wsReplayInputExists {
-			lastTurnReplayInput = append(lastTurnReplayInput, cloneOpenAIWSRawMessages(result.wsReplayInput)...)
-			lastTurnReplayInputExists = true
-		}
-		nextStrictState, strictStateErr := buildOpenAIWSIngressPreviousTurnStrictState(currentPayload)
-		if strictStateErr != nil {
-			lastTurnStrictState = nil
+		if remaining, ok := sessionSoftLimitRemaining(time.Now()); ok && remaining <= 0 {
 			logOpenAIWSModeInfo(
-				"ingress_ws_prev_response_strict_state_skip account_id=%d turn=%d conn_id=%s reason=build_error cause=%s",
+				"ingress_ws_session_soft_limit account_id=%d turn=%d conn_id=%s age_seconds=%d action=close_at_turn_boundary",
 				account.ID,
 				turn,
 				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(strictStateErr.Error(), openAIWSLogValueMaxLen),
+				int(sessionLease.Age(time.Now()).Seconds()),
 			)
-		} else {
-			lastTurnStrictState = nextStrictState
+			return closeForConnectionLimit()
 		}
 
-		if responseID != "" && stateStore != nil {
-			ttl := s.openAIWSResponseStickyTTL()
-			logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, stateStore.BindResponseAccount(ctx, groupID, responseID, account.ID, ttl))
-			stateStore.BindResponseConn(responseID, connID, ttl)
+		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
+		waitTimeout := idleTimeout
+		waitForSoftLimit := false
+		if remaining, ok := sessionSoftLimitRemaining(time.Now()); ok && remaining > 0 && (waitTimeout <= 0 || remaining <= waitTimeout) {
+			waitTimeout = remaining
+			waitForSoftLimit = true
 		}
-		if stateStore != nil && storeDisabled && sessionHash != "" {
-			stateStore.BindSessionConn(groupID, sessionHash, connID, s.openAIWSSessionStickyTTL())
+		waitCtx := ctx
+		cancelWait := func() {}
+		if waitTimeout > 0 {
+			waitCtx, cancelWait = context.WithTimeout(ctx, waitTimeout)
 		}
-		if connID != "" {
-			preferredConnID = connID
-		}
-
-		nextClientMessage, readErr := readClientMessage()
+		nextClientFrame, readErr := clientActor.Next(waitCtx)
+		cancelWait()
 		if readErr != nil {
+			if waitTimeout > 0 && errors.Is(readErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				if waitForSoftLimit {
+					logOpenAIWSModeInfo(
+						"ingress_ws_session_soft_limit account_id=%d turn=%d conn_id=%s age_seconds=%d action=close_while_idle",
+						account.ID,
+						turn,
+						truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+						int(sessionLease.Age(time.Now()).Seconds()),
+					)
+					return closeForConnectionLimit()
+				}
+				const idleCloseReason = "websocket idle timeout"
+				logOpenAIWSModeInfo("ingress_ws_inter_turn_idle_timeout account_id=%d timeout_seconds=%d", account.ID, int(idleTimeout.Seconds()))
+				// Match the upstream ReadOpenAIWSClientMessage lifecycle: emit the
+				// typed close while the permanent actor is still reading, then force
+				// the transport closed after the peer's close acknowledgement. The
+				// handler may close again, which coder/websocket treats idempotently.
+				_ = clientConn.Close(coderws.StatusNormalClosure, idleCloseReason)
+				_ = clientConn.CloseNow()
+				return NewOpenAIWSClientCloseError(
+					coderws.StatusNormalClosure,
+					idleCloseReason,
+					readErr,
+				)
+			}
 			if isOpenAIWSClientDisconnectError(readErr) {
 				closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
 				logOpenAIWSModeInfo(
@@ -1589,7 +1500,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return fmt.Errorf("read client websocket request: %w", readErr)
 		}
 
-		nextPayload, parseErr := parseClientPayload(nextClientMessage)
+		nextPayload, parseErr := parseClientPayload(nextClientFrame.payload)
 		if parseErr != nil {
 			return parseErr
 		}
