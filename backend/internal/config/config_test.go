@@ -199,11 +199,17 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	if cfg.Gateway.OpenAIWS.IngressModeDefault != "ctx_pool" {
 		t.Fatalf("Gateway.OpenAIWS.IngressModeDefault = %q, want %q", cfg.Gateway.OpenAIWS.IngressModeDefault, "ctx_pool")
 	}
-	if cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds != 300 {
-		t.Fatalf("Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = %d, want 300", cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds)
+	if cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds != 0 {
+		t.Fatalf("Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = %d, want 0", cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds)
 	}
-	if cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey != 64 {
-		t.Fatalf("Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = %d, want 64", cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey)
+	if cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey != 1024 {
+		t.Fatalf("Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = %d, want 1024", cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey)
+	}
+	if cfg.Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds != 55*60 {
+		t.Fatalf("Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds = %d, want %d", cfg.Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds, 55*60)
+	}
+	if cfg.Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds != 90 {
+		t.Fatalf("Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds = %d, want 90", cfg.Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds)
 	}
 }
 

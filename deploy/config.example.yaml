@@ -257,10 +257,18 @@ gateway:
     # ingress 默认模式：off|ctx_pool|passthrough|http_bridge（仅 mode_router_v2_enabled=true 生效）
     # 兼容旧值：shared/dedicated 会按 ctx_pool 处理。
     ingress_mode_default: ctx_pool
-    # Close a client WebSocket that stays idle between completed turns (seconds). Set 0 to disable.
-    ingress_inter_turn_idle_timeout_seconds: 300
+    # Close a client WebSocket that stays idle between completed turns (seconds).
+    # Keep 0 for long-lived Codex sessions; transport Ping/Pong still detects dead peers.
+    ingress_inter_turn_idle_timeout_seconds: 0
     # Limit live client WebSocket ingress sessions per API key across all instances. Set 0 to disable.
-    max_ingress_connections_per_api_key: 64
+    # A single upstream key is commonly shared by a gateway. Keep this high;
+    # set to 0 only when another layer strictly bounds open WebSockets.
+    max_ingress_connections_per_api_key: 1024
+    # Close only at a completed turn boundary. The effective limit is
+    # deterministically jittered between 50 and 55 minutes. Zero uses 3300.
+    ingress_session_soft_max_age_seconds: 3300
+    # Only never-used pooled sockets this fresh may start an ingress session. Zero uses 90.
+    ingress_prewarm_max_idle_seconds: 90
     # 全局总开关，默认 true；关闭时所有请求保持原有 HTTP/SSE 路由
     enabled: true
     # 按账号类型细分开关
@@ -270,8 +278,6 @@ gateway:
     force_http: false
     # 允许在 WSv2 下按策略恢复 store=true（默认 false）
     allow_store_recovery: false
-    # ingress 模式收到 previous_response_not_found 时，自动去掉 previous_response_id 重试一次（默认 true）
-    ingress_previous_response_recovery_enabled: true
     # store=false 且无可复用会话连接时的策略：
     # strict=强制新建连接（隔离优先），adaptive=仅在高风险失败后强制新建，off=尽量复用（性能优先）
     store_disabled_conn_mode: strict
@@ -283,7 +289,8 @@ gateway:
     # 协议 feature 开关，v2 优先于 v1
     responses_websockets: false
     responses_websockets_v2: true
-    # 连接池参数（按账号池化复用）
+    # 连接池参数（按账号池化复用）。每条 live ingress WS 在 turn 间也独占一个 socket，
+    # 因此 max_conns_per_account 还决定单账号可保持的长连接数量。
     max_conns_per_account: 128
     min_idle_per_account: 4
     max_idle_per_account: 12

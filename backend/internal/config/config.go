@@ -932,6 +932,15 @@ type GatewayOpenAIWSConfig struct {
 	// MaxIngressConnectionsPerAPIKey bounds live client WebSocket ingress sessions
 	// per API key across all instances. Zero disables this protection.
 	MaxIngressConnectionsPerAPIKey int `mapstructure:"max_ingress_connections_per_api_key"`
+	// IngressSessionSoftMaxAgeSeconds is the upper bound for an ingress-owned
+	// upstream WebSocket. The effective per-connection limit is jittered into
+	// the final 10/11 of this window and enforced only between turns. Zero uses
+	// the runtime default for compatibility with partially constructed configs.
+	IngressSessionSoftMaxAgeSeconds int `mapstructure:"ingress_session_soft_max_age_seconds"`
+	// IngressPrewarmMaxIdleSeconds limits how long a never-used pooled socket is
+	// eligible to become an ingress session connection. Zero uses the runtime
+	// default for compatibility with partially constructed configs.
+	IngressPrewarmMaxIdleSeconds int `mapstructure:"ingress_prewarm_max_idle_seconds"`
 	// Enabled: 全局总开关（默认 true）
 	Enabled bool `mapstructure:"enabled"`
 	// OAuthEnabled: 是否允许 OpenAI OAuth 账号使用 WS
@@ -942,8 +951,6 @@ type GatewayOpenAIWSConfig struct {
 	ForceHTTP bool `mapstructure:"force_http"`
 	// AllowStoreRecovery: 允许在 WSv2 下按策略恢复 store=true（默认 false）
 	AllowStoreRecovery bool `mapstructure:"allow_store_recovery"`
-	// IngressPreviousResponseRecoveryEnabled: ingress 模式收到 previous_response_not_found 时，是否允许自动去掉 previous_response_id 重试一次（默认 true）
-	IngressPreviousResponseRecoveryEnabled bool `mapstructure:"ingress_previous_response_recovery_enabled"`
 	// StoreDisabledConnMode: store=false 且无可复用会话连接时的建连策略（strict/adaptive/off）
 	// - strict: 强制新建连接（隔离优先）
 	// - adaptive: 仅在高风险失败后强制新建连接（性能与隔离折中）
@@ -1958,13 +1965,14 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.enabled", true)
 	viper.SetDefault("gateway.openai_ws.mode_router_v2_enabled", false)
 	viper.SetDefault("gateway.openai_ws.ingress_mode_default", "ctx_pool")
-	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", 300)
-	viper.SetDefault("gateway.openai_ws.max_ingress_connections_per_api_key", 64)
+	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", 0)
+	viper.SetDefault("gateway.openai_ws.max_ingress_connections_per_api_key", 1024)
+	viper.SetDefault("gateway.openai_ws.ingress_session_soft_max_age_seconds", 55*60)
+	viper.SetDefault("gateway.openai_ws.ingress_prewarm_max_idle_seconds", 90)
 	viper.SetDefault("gateway.openai_ws.oauth_enabled", true)
 	viper.SetDefault("gateway.openai_ws.apikey_enabled", true)
 	viper.SetDefault("gateway.openai_ws.force_http", false)
 	viper.SetDefault("gateway.openai_ws.allow_store_recovery", false)
-	viper.SetDefault("gateway.openai_ws.ingress_previous_response_recovery_enabled", true)
 	viper.SetDefault("gateway.openai_ws.store_disabled_conn_mode", "strict")
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
@@ -2745,6 +2753,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey < 0 {
 		return fmt.Errorf("gateway.openai_ws.max_ingress_connections_per_api_key must be non-negative")
+	}
+	if c.Gateway.OpenAIWS.IngressSessionSoftMaxAgeSeconds < 0 {
+		return fmt.Errorf("gateway.openai_ws.ingress_session_soft_max_age_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIWS.IngressPrewarmMaxIdleSeconds < 0 {
+		return fmt.Errorf("gateway.openai_ws.ingress_prewarm_max_idle_seconds must be non-negative")
 	}
 	if c.Gateway.OpenAIWS.MinIdlePerAccount < 0 {
 		return fmt.Errorf("gateway.openai_ws.min_idle_per_account must be non-negative")
