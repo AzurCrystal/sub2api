@@ -236,9 +236,12 @@ type OpenAIForwardResult struct {
 	ServiceTier *string
 	// ReasoningEffort is extracted from request body (reasoning.effort) or derived from model suffix.
 	// Stored for usage records display; nil means not provided / not applicable.
-	ReasoningEffort    *string
-	Stream             bool
-	OpenAIWSMode       bool
+	ReasoningEffort *string
+	Stream          bool
+	OpenAIWSMode    bool
+	// Warmup marks a response.create with generate=false. It still participates
+	// in the WS session state machine, but it must not create a usage record.
+	Warmup             bool
 	ResponseHeaders    http.Header
 	Duration           time.Duration
 	FirstTokenMs       *int
