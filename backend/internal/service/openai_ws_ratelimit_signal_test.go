@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type openAIWSRateLimitSignalRepo struct {
@@ -380,13 +381,20 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`))
 	cancelWrite()
 	require.NoError(t, err)
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+	msgType, errorEvent, readErr := clientConn.Read(readCtx)
+	cancelRead()
+	require.NoError(t, readErr)
+	require.Equal(t, coderws.MessageText, msgType)
+	require.Equal(t, "error", gjson.GetBytes(errorEvent, "type").String())
+	require.Equal(t, "usage_limit_reached", gjson.GetBytes(errorEvent, "error.type").String())
+	require.Equal(t, "rate_limit_exceeded", gjson.GetBytes(errorEvent, "error.code").String())
+
+	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
 
 	select {
 	case serverErr := <-serverErrCh:
-		require.Error(t, serverErr)
-		var failoverErr *UpstreamFailoverError
-		require.ErrorAs(t, serverErr, &failoverErr)
-		require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+		require.NoError(t, serverErr, "普通 error event 只结束当前 turn，健康 session 应由客户端正常关闭")
 		require.Len(t, repo.rateLimitCalls, 1)
 		require.WithinDuration(t, time.Unix(resetAt, 0), repo.rateLimitCalls[0], 2*time.Second)
 	case <-time.After(5 * time.Second):

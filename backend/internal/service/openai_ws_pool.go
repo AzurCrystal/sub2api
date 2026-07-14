@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -70,6 +71,10 @@ type openAIWSAcquireRequest struct {
 	HeadersFactory  func(context.Context, http.Header) (http.Header, error)
 	ProxyURL        string
 	PreferredConnID string
+	// IngressOnly marks sockets whose immutable handshake belongs exclusively
+	// to a downstream Responses WebSocket session. Ordinary pool acquisition
+	// must never select or queue behind this connection class.
+	IngressOnly bool
 	// ForceNewConn: 强制本次获取新连接（避免复用导致连接内续链状态互相污染）。
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
@@ -122,6 +127,13 @@ func (l *openAIWSConnLease) Reused() bool {
 		return false
 	}
 	return l.reused
+}
+
+func (l *openAIWSConnLease) Age(now time.Time) time.Duration {
+	if l == nil || l.conn == nil {
+		return 0
+	}
+	return l.conn.age(now)
 }
 
 func (l *openAIWSConnLease) HandshakeHeader(name string) string {
@@ -236,6 +248,17 @@ func (l *openAIWSConnLease) Release() {
 	}
 }
 
+// Destroy releases the lease and permanently removes its connection from the
+// pool. Ingress sessions use this because an OpenAI Responses WebSocket keeps
+// connection-local response state and must never cross user/session ownership.
+func (l *openAIWSConnLease) Destroy() {
+	if l == nil {
+		return
+	}
+	l.MarkBroken()
+	l.Release()
+}
+
 type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
@@ -254,6 +277,14 @@ type openAIWSConn struct {
 	createdAtNano atomic.Int64
 	lastUsedNano  atomic.Int64
 	prewarmed     atomic.Bool
+	semanticBound atomic.Bool
+	// ingressOnly is immutable after the connection is published to the pool.
+	// It prevents ordinary HTTP->WS traffic from adopting a socket whose
+	// handshake carries downstream-session-specific headers.
+	ingressOnly bool
+	// ingressHandshakeIdentity binds an unused prewarm socket to the exact
+	// request headers used for its immutable WebSocket handshake.
+	ingressHandshakeIdentity [sha256.Size]byte
 }
 
 func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders http.Header) *openAIWSConn {
@@ -375,6 +406,9 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
+	// Once a semantic request is written, this socket is no longer an unbound
+	// prewarm candidate. The bit is intentionally irreversible.
+	c.semanticBound.Store(true)
 	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
 		return err
 	}
@@ -541,6 +575,10 @@ func (c *openAIWSConn) markPrewarmed() {
 		return
 	}
 	c.prewarmed.Store(true)
+}
+
+func (c *openAIWSConn) isSemanticBound() bool {
+	return c != nil && c.semanticBound.Load()
 }
 
 type openAIWSAccountPool struct {
@@ -825,7 +863,183 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	if p != nil {
 		p.metrics.acquireTotal.Add(1)
 	}
-	return p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0)
+	ordinaryReq := cloneOpenAIWSAcquireRequest(req)
+	ordinaryReq.IngressOnly = false
+	return p.acquire(ctx, ordinaryReq, 0)
+}
+
+// AcquireIngressSession returns either a freshly dialed socket or a never-used
+// prewarmed socket. It never queues behind a semantically bound connection:
+// Responses WS state is connection-local and an ingress lease owns that socket
+// until the downstream session ends.
+func (p *openAIWSConnPool) AcquireIngressSession(
+	ctx context.Context,
+	req openAIWSAcquireRequest,
+	maxPrewarmIdle time.Duration,
+) (*openAIWSConnLease, error) {
+	if p == nil || req.Account == nil || req.Account.ID <= 0 {
+		return nil, errors.New("invalid ws ingress acquire request")
+	}
+	if stringsTrim(req.WSURL) == "" {
+		return nil, errors.New("ws url is empty")
+	}
+	if maxPrewarmIdle <= 0 {
+		return nil, errors.New("ws ingress prewarm max idle must be positive")
+	}
+	p.metrics.acquireTotal.Add(1)
+	req.IngressOnly = true
+	req.ForcePreferredConn = false
+	req.PreferredConnID = ""
+
+	accountID := req.Account.ID
+	betaFeatures := normalizeOpenAIWSBetaFeatures(req.Headers)
+	handshakeIdentity := openAIWSIngressHandshakeIdentity(req.Account.ID, req.WSURL, req.ProxyURL, req.Headers)
+	for {
+		// Account concurrency is acquired per active turn by the ingress handler.
+		// Idle pinned sessions still need their transport, so applying the dynamic
+		// turn-concurrency cap here would disconnect otherwise idle Codex clients.
+		effectiveMaxConns := p.maxConnsHardCap()
+		if effectiveMaxConns <= 0 {
+			return nil, errOpenAIWSConnQueueFull
+		}
+
+		ap := p.getOrCreateAccountPool(accountID)
+		ap.mu.Lock()
+		ap.lastAcquire = cloneOpenAIWSAcquireRequestPtr(&req)
+		now := time.Now()
+		evicted := make([]*openAIWSConn, 0, 2)
+		if ap.lastCleanupAt.IsZero() || now.Sub(ap.lastCleanupAt) >= openAIWSAcquireCleanupInterval {
+			evicted = append(evicted, p.cleanupAccountLocked(ap, now, effectiveMaxConns)...)
+			ap.lastCleanupAt = now
+		}
+
+		pickStartedAt := time.Now()
+		var candidate *openAIWSConn
+		if !req.ForceNewConn {
+			for _, conn := range ap.conns {
+				if !openAIWSIngressPrewarmEligible(conn, betaFeatures, handshakeIdentity, now, maxPrewarmIdle) {
+					continue
+				}
+				if conn.tryAcquire() {
+					candidate = conn
+					break
+				}
+			}
+		}
+		if candidate != nil {
+			connPick := time.Since(pickStartedAt)
+			p.recordConnPickDuration(connPick)
+			ap.mu.Unlock()
+			closeOpenAIWSConns(evicted)
+			p.metrics.acquireReuseTotal.Add(1)
+			p.ensureTargetIdleAsync(accountID)
+			return &openAIWSConnLease{
+				pool:      p,
+				accountID: accountID,
+				conn:      candidate,
+				connPick:  connPick,
+				reused:    true,
+			}, nil
+		}
+
+		// Bound or stale idle sockets cannot become ingress sessions. Reclaim one
+		// only when it blocks a fresh dial, preserving ordinary HTTP->WS reuse
+		// while capacity remains available.
+		if len(ap.conns)+ap.creating >= effectiveMaxConns {
+			if reclaim := p.pickIngressReclaimableConnLocked(ap); reclaim != nil {
+				delete(ap.conns, reclaim.id)
+				delete(ap.pinnedConns, reclaim.id)
+				evicted = append(evicted, reclaim)
+				p.metrics.scaleDownTotal.Add(1)
+			}
+		}
+
+		if len(ap.conns)+ap.creating < effectiveMaxConns {
+			connPick := time.Since(pickStartedAt)
+			p.recordConnPickDuration(connPick)
+			ap.creating++
+			ap.mu.Unlock()
+			closeOpenAIWSConns(evicted)
+
+			conn, dialErr := p.dialConn(ctx, req)
+			// Hold the newly dialed ingress socket before publishing it in the
+			// shared account index. Otherwise an ordinary Acquire can observe the
+			// socket during the insertion-to-tryAcquire window.
+			if dialErr == nil && (conn == nil || !conn.tryAcquire()) {
+				if conn != nil {
+					conn.close()
+				}
+				dialErr = errOpenAIWSConnClosed
+			}
+			ap = p.getOrCreateAccountPool(accountID)
+			ap.mu.Lock()
+			ap.creating--
+			if dialErr != nil {
+				ap.prewarmFails++
+				ap.prewarmFailAt = time.Now()
+				ap.signalChangedLocked()
+				ap.mu.Unlock()
+				return nil, dialErr
+			}
+			ap.conns[conn.id] = conn
+			ap.prewarmFails = 0
+			ap.prewarmFailAt = time.Time{}
+			ap.signalChangedLocked()
+			ap.mu.Unlock()
+			p.metrics.acquireCreateTotal.Add(1)
+
+			p.ensureTargetIdleAsync(accountID)
+			return &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick}, nil
+		}
+
+		changedCh := ap.changeChannelLocked()
+		ap.mu.Unlock()
+		closeOpenAIWSConns(evicted)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-changedCh:
+		}
+	}
+}
+
+func openAIWSIngressPrewarmEligible(
+	conn *openAIWSConn,
+	betaFeatures string,
+	handshakeIdentity [sha256.Size]byte,
+	now time.Time,
+	maxIdle time.Duration,
+) bool {
+	if conn == nil || !conn.ingressOnly || conn.isSemanticBound() || conn.isLeased() || conn.waiters.Load() > 0 {
+		return false
+	}
+	if !conn.matchesBetaFeatures(betaFeatures) || conn.ingressHandshakeIdentity != handshakeIdentity {
+		return false
+	}
+	idle := conn.idleDuration(now)
+	return idle >= 0 && idle <= maxIdle
+}
+
+func (p *openAIWSConnPool) pickIngressReclaimableConnLocked(
+	ap *openAIWSAccountPool,
+) *openAIWSConn {
+	if ap == nil {
+		return nil
+	}
+	var oldest *openAIWSConn
+	for _, conn := range ap.conns {
+		if conn == nil || conn.isLeased() || conn.waiters.Load() > 0 || p.isConnPinnedLocked(ap, conn.id) {
+			continue
+		}
+		// Candidate selection already failed, so every idle socket here is
+		// unusable for this ingress handshake (ordinary class, different
+		// identity, semantically bound, or stale). At capacity, preserving such
+		// a prewarm would block a live downstream session until acquire timeout.
+		if oldest == nil || conn.lastUsedAt().Before(oldest.lastUsedAt()) {
+			oldest = conn
+		}
+	}
+	return oldest
 }
 
 func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireRequest, retry int) (*openAIWSConnLease, error) {
@@ -866,7 +1080,7 @@ retryAcquire:
 				return nil, errOpenAIWSPreferredConnUnavailable
 			}
 			preferredConn, ok := ap.conns[preferredConnID]
-			if !ok || !preferredConn.matchesBetaFeatures(betaFeatures) {
+			if !ok || preferredConn == nil || preferredConn.ingressOnly || !preferredConn.matchesBetaFeatures(betaFeatures) {
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
@@ -947,7 +1161,7 @@ retryAcquire:
 		}
 
 		if preferredConnID != "" {
-			if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesBetaFeatures(betaFeatures) && conn.tryAcquire() {
+			if conn, ok := ap.conns[preferredConnID]; ok && conn != nil && !conn.ingressOnly && conn.matchesBetaFeatures(betaFeatures) && conn.tryAcquire() {
 				connPick := time.Since(pickStartedAt)
 				p.recordConnPickDuration(connPick)
 				ap.mu.Unlock()
@@ -991,7 +1205,7 @@ retryAcquire:
 			return lease, nil
 		}
 		for _, conn := range ap.conns {
-			if conn == nil || conn == best || !conn.matchesBetaFeatures(betaFeatures) {
+			if conn == nil || conn.ingressOnly || conn == best || !conn.matchesBetaFeatures(betaFeatures) {
 				continue
 			}
 			if conn.tryAcquire() {
@@ -1064,6 +1278,15 @@ retryAcquire:
 		closeOpenAIWSConns(evicted)
 
 		conn, dialErr := p.dialConn(ctx, req)
+		// Hold a fresh socket before publishing it. This prevents both ordinary
+		// acquire and the ingress capacity reclaimer from observing an idle
+		// connection in the insertion-to-tryAcquire window.
+		if dialErr == nil && (conn == nil || !conn.tryAcquire()) {
+			if conn != nil {
+				conn.close()
+			}
+			dialErr = errOpenAIWSConnClosed
+		}
 
 		ap = p.getOrCreateAccountPool(accountID)
 		ap.mu.Lock()
@@ -1081,13 +1304,6 @@ retryAcquire:
 		ap.mu.Unlock()
 		p.metrics.acquireCreateTotal.Add(1)
 
-		if !conn.tryAcquire() {
-			if err := conn.acquire(ctx); err != nil {
-				conn.close()
-				p.evictConn(accountID, conn.id)
-				return nil, err
-			}
-		}
 		lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick}
 		p.ensureTargetIdleAsync(accountID)
 		return lease, nil
@@ -1179,7 +1395,10 @@ func (p *openAIWSConnPool) pickOldestIdleConnWithDifferentBetaFeaturesLocked(ap 
 	}
 	var oldest *openAIWSConn
 	for _, conn := range ap.conns {
-		if conn == nil || conn.matchesBetaFeatures(betaFeatures) || conn.isLeased() || conn.waiters.Load() > 0 || p.isConnPinnedLocked(ap, conn.id) {
+		if conn == nil || conn.isLeased() || conn.waiters.Load() > 0 || p.isConnPinnedLocked(ap, conn.id) {
+			continue
+		}
+		if !conn.ingressOnly && conn.matchesBetaFeatures(betaFeatures) {
 			continue
 		}
 		if oldest == nil || conn.lastUsedAt().Before(oldest.lastUsedAt()) {
@@ -1336,7 +1555,7 @@ func (p *openAIWSConnPool) pickLeastBusyConnLocked(ap *openAIWSAccountPool, pref
 	}
 	preferredConnID = stringsTrim(preferredConnID)
 	if preferredConnID != "" {
-		if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesBetaFeatures(betaFeatures) {
+		if conn, ok := ap.conns[preferredConnID]; ok && conn != nil && !conn.ingressOnly && conn.matchesBetaFeatures(betaFeatures) {
 			return conn
 		}
 	}
@@ -1344,7 +1563,7 @@ func (p *openAIWSConnPool) pickLeastBusyConnLocked(ap *openAIWSAccountPool, pref
 	var bestWaiters int32
 	var bestLastUsed time.Time
 	for _, conn := range ap.conns {
-		if conn == nil || !conn.matchesBetaFeatures(betaFeatures) {
+		if conn == nil || conn.ingressOnly || !conn.matchesBetaFeatures(betaFeatures) {
 			continue
 		}
 		waiters := conn.waiters.Load()
@@ -1677,6 +1896,8 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
 	pooledConn.betaFeatures = normalizeOpenAIWSBetaFeatures(req.Headers)
+	pooledConn.ingressOnly = req.IngressOnly
+	pooledConn.ingressHandshakeIdentity = openAIWSIngressHandshakeIdentity(req.Account.ID, req.WSURL, req.ProxyURL, req.Headers)
 	return pooledConn, nil
 }
 
@@ -1878,6 +2099,43 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 	}
 	sort.Strings(normalized)
 	return strings.Join(normalized, ",")
+}
+
+// openAIWSIngressHandshakeIdentity hashes the complete immutable request
+// header set. A prewarm created from one downstream session must never be
+// adopted by another session whose identity, turn-state, or client headers
+// differ, even when no semantic response.create frame has been written yet.
+func openAIWSIngressHandshakeIdentity(accountID int64, wsURL, proxyURL string, headers http.Header) [sha256.Size]byte {
+	valuesByName := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		valuesByName[name] = append(valuesByName[name], values...)
+	}
+	names := make([]string, 0, len(valuesByName))
+	for name, values := range valuesByName {
+		sort.Strings(values)
+		valuesByName[name] = values
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "account:%d;", accountID)
+	_, _ = fmt.Fprintf(h, "ws-url:%d:%s;", len(strings.TrimSpace(wsURL)), strings.TrimSpace(wsURL))
+	_, _ = fmt.Fprintf(h, "proxy-url:%d:%s;", len(strings.TrimSpace(proxyURL)), strings.TrimSpace(proxyURL))
+	_, _ = fmt.Fprintf(h, "headers:%d;", len(names))
+	for _, name := range names {
+		values := valuesByName[name]
+		_, _ = fmt.Fprintf(h, "name:%d:%s;values:%d;", len(name), name, len(values))
+		for _, value := range values {
+			_, _ = fmt.Fprintf(h, "value:%d:%s;", len(value), value)
+		}
+	}
+	var identity [sha256.Size]byte
+	copy(identity[:], h.Sum(nil))
+	return identity
 }
 
 func cloneHeader(src http.Header) http.Header {
